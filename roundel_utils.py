@@ -161,74 +161,75 @@ def load_font(size):
 # --------------------------------------------------------------
 # Initialization
 # --------------------------------------------------------------
-def initialize_app(data_path, patient, study_date, sax_series_uid, preprocess=True):
+def initialize_app(data_path, patient, study_date, sax_series_uid, case_key=None, preprocess=True):
+    """Load a case into session_state.
+
+    Image stage (always): raw image + geometry, and the EDV/ESV Finder frames.
+    Mask stage: runs straight away when a mask is available (supplied with the
+    series, or generated earlier for this case); otherwise it runs from
+    confirm_selection() once the segmentation model has produced one.
+    """
+    case_key = case_key or sax_series_uid
     st.session_state['data_path'] = data_path
     st.session_state['sax_series_uid'] = sax_series_uid
     st.session_state['patient'] = patient
     st.session_state['study_date'] = study_date
-    
-    # Store the last selected UID in session_state
-    if "last_sax_uid" not in st.session_state:
-        st.session_state.last_sax_uid = None
 
-    # If user changes series UID, clear relevant session state
-    if st.session_state.last_sax_uid != sax_series_uid:
+    # Store the last loaded case in session_state
+    if "last_case_key" not in st.session_state:
+        st.session_state.last_case_key = None
+
+    # If the user loads a different case, clear relevant session state
+    if st.session_state.last_case_key != case_key:
         keys_to_clear = [
+            "raw",
             "preprocessed",
             "edited_mask",
             "mask_hash",
             "edv_esv_selected",
             "slice_idx",
             "initialized_all",
-            # any other series-specific keys
+            "canvas",
+            "lv_geom",
+            "lv_geom_idx",
+            "lv_geom_4d",
+            "lv_geom_4d_uid",
+            "segmentation_error",
+            # any other case-specific keys
         ]
         for key in keys_to_clear:
             if key in st.session_state:
                 del st.session_state[key]
-        st.session_state.last_sax_uid = sax_series_uid
+        st.session_state.last_case_key = case_key
 
     if "initialized_all" in st.session_state:
         return
 
     raw_image = load_nii(f'{data_path}/image___{sax_series_uid}.nii.gz')
-    raw_mask = load_nii(f'{data_path}/masks___{sax_series_uid}.nii.gz').astype('uint8')
-
     sax_df = pd.read_csv(f'{data_path}/saxdf___{sax_series_uid}.csv')
-
     pixelspacing, thickness = float(sax_df['pixelspacing'].iloc[0]), float(sax_df['thickness'].iloc[0])
+    T = raw_image.shape[3]
 
-    N = len(np.unique(raw_mask))
-    raw_mask = np.eye(N, dtype=np.uint8)[raw_mask]
-    raw_shape = raw_image.shape
+    st.session_state['cache_config_path'] = f"{cache_dir}/config___{case_key}.json"
+    st.session_state['cache_mask_path'] = f"{cache_dir}/masks___{case_key}.npy"
+    st.session_state['generated_mask_path'] = f"{cache_dir}/generated___{case_key}.nii.gz"
 
-    # -----------------------------
-    # Compute raw indices
-    # -----------------------------
-    volume = np.sum(raw_mask[...,-1], axis=(0,1,2))
-    raw_dia_idx = int(np.argmax(volume))
-    raw_sys_idx = np.where(volume != 0)[0][np.argmin(volume[volume != 0])]
-
-
-    # Compute raw metrics
-    raw_volume, raw_masses, raw_edv, raw_esv, raw_sv, raw_ef, raw_mass = calculate_sax_metrics(
-        raw_mask, pixelspacing, thickness, raw_dia_idx, raw_sys_idx
-    )
-
-
+    # Raw metrics are filled in by set_mask() once a mask exists. Until then the
+    # EDV/ESV Finder starts at frame 0 (ED for a gated cine) and ~1/3 of the cycle.
     st.session_state.raw = {
         "image": raw_image,
-        "mask": raw_mask,
-        "shape": raw_shape,
-        "raw_dia_idx": raw_dia_idx,
-        "raw_sys_idx": raw_sys_idx,
-        "raw_edv":raw_edv,
-        "raw_esv":raw_esv,
-        "raw_sv":raw_sv,
-        "raw_ef":raw_ef,
-        "raw_mass":raw_mass,
-        "raw_volume": raw_volume,
-        'pixelspacing':pixelspacing,
-        'thickness':thickness
+        "mask": None,
+        "shape": raw_image.shape,
+        "raw_dia_idx": 0,
+        "raw_sys_idx": T // 3,
+        "raw_edv": None,
+        "raw_esv": None,
+        "raw_sv": None,
+        "raw_ef": None,
+        "raw_mass": None,
+        "raw_volume": None,
+        'pixelspacing': pixelspacing,
+        'thickness': thickness,
     }
 
     # -----------------------------
@@ -237,7 +238,80 @@ def initialize_app(data_path, patient, study_date, sax_series_uid, preprocess=Tr
     if "edv_esv_selected" not in st.session_state:
         st.session_state.edv_esv_selected = {"dia_idx": None, "sys_idx": None, "confirmed": False}
 
+    supplied_mask_path = f'{data_path}/masks___{sax_series_uid}.nii.gz'
+    if os.path.exists(supplied_mask_path):
+        set_mask(load_nii(supplied_mask_path).astype('uint8'))
+    elif os.path.exists(st.session_state['generated_mask_path']):
+        # segmentation already ran for this case in an earlier session
+        set_mask(load_nii(st.session_state['generated_mask_path']).astype('uint8'))
+    else:
+        prepare_image_only()
 
+    st.session_state.initialized_all = True
+
+
+def prepare_image_only():
+    """Image stage without a mask: the EDV/ESV Finder shows the full,
+    uncropped field of view (the crop box comes from the mask later)."""
+    image = st.session_state.raw["image"]
+    H, W, D, T = image.shape
+    make_video(image, np.zeros(image.shape + (3,), dtype=np.uint8), save_file=edv_esv_gif_path)
+    gif = Image.open(edv_esv_gif_path)
+
+    st.session_state.preprocessed = {
+        "image": image,
+        "mask": None,
+        "H": H,
+        "W": W,
+        "D": D,
+        "T": T,
+        "N": 3,
+        "edv_esv_frames": [frame.copy() for frame in ImageSequence.Iterator(gif)],
+        "crop_box": [0, 0, W, H],
+    }
+
+
+def set_mask(labels, dia_idx=None, sys_idx=None):
+    """Mask stage, part 1: store the (rows, cols, slices, frames) label map and
+    its raw metrics. ED/ES default to the largest/smallest blood-pool volume."""
+    raw = st.session_state.raw
+    pixelspacing, thickness = raw['pixelspacing'], raw['thickness']
+
+    N = max(3, int(labels.max()) + 1)
+    raw_mask = np.eye(N, dtype=np.uint8)[labels]
+
+    # -----------------------------
+    # Compute raw indices
+    # -----------------------------
+    volume = np.sum(raw_mask[..., lv_idx], axis=(0, 1, 2))
+    if dia_idx is None:
+        dia_idx = int(np.argmax(volume))
+    if sys_idx is None:
+        nonzero = np.where(volume != 0)[0]
+        sys_idx = int(nonzero[np.argmin(volume[nonzero])]) if len(nonzero) else dia_idx
+
+    # Compute raw metrics
+    raw_volume, raw_masses, raw_edv, raw_esv, raw_sv, raw_ef, raw_mass = calculate_sax_metrics(
+        raw_mask, pixelspacing, thickness, dia_idx, sys_idx
+    )
+
+    raw.update({
+        "mask": raw_mask,
+        "raw_dia_idx": dia_idx,
+        "raw_sys_idx": sys_idx,
+        "raw_edv": raw_edv,
+        "raw_esv": raw_esv,
+        "raw_sv": raw_sv,
+        "raw_ef": raw_ef,
+        "raw_mass": raw_mass,
+        "raw_volume": raw_volume,
+    })
+    prepare_mask_stage(raw["image"], raw_mask)
+
+
+def prepare_mask_stage(raw_image, raw_mask):
+    """Mask stage, part 2: crop around the mask, upsample for editing, and
+    restore any cached edits for this case."""
     # -----------------------------
     # Preprocess / crop if required
     # -----------------------------
@@ -251,27 +325,22 @@ def initialize_app(data_path, patient, study_date, sax_series_uid, preprocess=Tr
     preprocessed_mask = raw_mask[y_min:y_max, x_min:x_max, :, :, :].astype('uint8')
     H, W, D, T, N = preprocessed_mask.shape
 
-    has_masks = np.where(np.sum(preprocessed_mask[...,-1], axis = (0,1,3))>0)[0]
-    mid_slice = len(has_masks)//2
-
     zoom = [st.session_state['subpixel_resolution'],st.session_state['subpixel_resolution'],1,1]
 
     smoothed_image = cv_zoom(preprocessed_image, zoom = zoom, interpolation=cv2.INTER_LINEAR)
 
-    st.session_state['cache_config_path'] = f"{cache_dir}/config___{sax_series_uid}.json"
-    st.session_state['cache_mask_path'] = f"{cache_dir}/masks___{sax_series_uid}.npy"
-
+    cached = False
     if os.path.exists(st.session_state['cache_config_path']) and os.path.exists(st.session_state['cache_mask_path']):
         smoothed_mask = load_cached_mask(st.session_state['cache_mask_path']).astype("uint8")
-        cached = True
-    else:
+        # a cache from a different crop/geometry can't be reused
+        cached = smoothed_mask.shape[:4] == smoothed_image.shape
+    if not cached:
         smoothed_mask = cv_zoom_smooth(
             preprocessed_mask,
             zoom=zoom + [1]
         )
-        cached = False
 
-    make_video(smoothed_image[:,:,has_masks[mid_slice-3:mid_slice+3],:], smoothed_mask[:,:,has_masks[mid_slice-3:mid_slice+3],:, :] * 0, save_file=edv_esv_gif_path)
+    make_video(smoothed_image, smoothed_mask * 0, save_file=edv_esv_gif_path)
     make_video(smoothed_image, smoothed_mask*0, save_file=blank_gif_path)
 
     gif = Image.open(edv_esv_gif_path)
@@ -306,7 +375,29 @@ def initialize_app(data_path, patient, study_date, sax_series_uid, preprocess=Tr
     st.session_state['edited_frames'] = None
     st.session_state['cached'] = cached
 
-    st.session_state.initialized_all = True
+
+def run_segmentation(dia_idx, sys_idx, progress=None):
+    """No mask was supplied: run the segmentation model on the confirmed ED/ES
+    frames and move on to the mask stage. Returns True on success; on failure
+    the message is left in session_state['segmentation_error']."""
+    import segmentation
+
+    report = progress or (lambda fraction, text: None)
+    raw = st.session_state.raw
+    try:
+        labels = segmentation.segment_sax(
+            raw["image"], raw["pixelspacing"], raw["thickness"], frames=[dia_idx, sys_idx],
+            progress=lambda f, text: report(0.8 * f, text))   # model = first 80% of the bar
+        labels = segmentation.validate_segmentation(labels, raw["image"].shape, [dia_idx, sys_idx])
+    except Exception as e:
+        st.session_state['segmentation_error'] = f"Segmentation failed: {e}"
+        return False
+
+    st.session_state.pop('segmentation_error', None)
+    nib.save(nib.Nifti1Image(labels, np.eye(4)), st.session_state['generated_mask_path'])
+    report(0.8, "Preparing masks for editing...")
+    set_mask(labels, dia_idx=dia_idx, sys_idx=sys_idx)
+    return True
 
 
 def cv_zoom(images, zoom, interpolation):
@@ -734,8 +825,16 @@ def frame_index_slider(
 
 
 
-def confirm_selection(dia_idx, sys_idx):
-    """Store confirmed EDV|ESV indices in session state."""
+def confirm_selection(dia_idx, sys_idx, progress=None):
+    """Store confirmed EDV|ESV indices in session state. If the case has no
+    mask yet, the segmentation model runs first; on failure nothing is confirmed.
+    ``progress(fraction, text)`` is called as the steps complete."""
+    report = progress or (lambda fraction, text: None)
+    if st.session_state.raw.get("mask") is None:
+        if not run_segmentation(dia_idx, sys_idx, progress=report):
+            return
+
+    report(0.95, "Rendering ED/ES overlay...")
     st.session_state.edv_esv_selected.update({
         "dia_idx": dia_idx,
         "sys_idx": sys_idx,
@@ -753,6 +852,23 @@ def confirm_selection(dia_idx, sys_idx):
     gif = Image.open(full_edited_gif_path)
     frames = [f.copy() for f in ImageSequence.Iterator(gif)]
     st.session_state['edited_frames'] = frames
+    report(1.0, "Done")
+
+
+def ed_es_overlay_frames():
+    """[ED, ES] images of the current (edited) mask over the cropped image.
+    Rebuilt when missing, e.g. after a case is restored from the cache."""
+    if st.session_state.get("edited_frames") is None:
+        sel = st.session_state.edv_esv_selected
+        make_video(
+            st.session_state.preprocessed["smooth_image"],
+            st.session_state["edited_mask"],
+            save_file=full_edited_gif_path,
+            mask_frames=[sel["dia_idx"], sel["sys_idx"]],
+        )
+        gif = Image.open(full_edited_gif_path)
+        st.session_state["edited_frames"] = [f.copy() for f in ImageSequence.Iterator(gif)]
+    return st.session_state["edited_frames"]
 
 
 
@@ -778,22 +894,37 @@ def edv_esv_view():
     with col_center:
         col_edv, _, col_esv = st.columns([0.45,0.1,0.45])
 
-        with col_edv:
-            dia_idx = frame_index_slider(T, frames, display_dia_idx, 'EDV Index', disabled_flag, key = 'edv')
+        if disabled_flag:
+            # confirmed: show the mask (segmented or supplied) over ED and ES
+            overlay = ed_es_overlay_frames()
+            with col_edv:
+                st.markdown(f"End-Diastole | *frame {display_dia_idx}*")
+                st.image(overlay[0], use_container_width=True)
+            with col_esv:
+                st.markdown(f"End-Systole | *frame {display_sys_idx}*")
+                st.image(overlay[1], use_container_width=True)
+        else:
+            with col_edv:
+                dia_idx = frame_index_slider(T, frames, display_dia_idx, 'EDV Index', disabled_flag, key = 'edv')
 
-        with col_esv:
-            sys_idx = frame_index_slider(T, frames, display_sys_idx, 'ESV Index', disabled_flag, key = 'esv')
+            with col_esv:
+                sys_idx = frame_index_slider(T, frames, display_sys_idx, 'ESV Index', disabled_flag, key = 'esv')
 
         st.write('')
+        if not disabled_flag and st.session_state.raw.get("mask") is None:
+            st.caption("No mask loaded: the segmentation model runs on the ED/ES frames when you confirm.")
+        if st.session_state.get("segmentation_error"):
+            st.error(st.session_state["segmentation_error"])
         if not disabled_flag:
-            st.button(
-                "Confirm EDV | ESV",
-                on_click=lambda: confirm_selection(dia_idx, sys_idx),
-                type="primary",
-                use_container_width=True
-            )
+            # The button only records the request: the work runs below it on this
+            # rerun, so the progress bar appears here rather than at the page top.
+            if st.button("Confirm EDV | ESV", type="primary", use_container_width=True):
+                bar = st.progress(0.0, text="Starting...")
+                confirm_selection(dia_idx, sys_idx,
+                                  progress=lambda f, text: bar.progress(min(max(f, 0.0), 1.0), text=text))
+                st.rerun()
         else:
-            st.success("EDV | ESV Confirmed!")
+            st.success("EDV | ESV Confirmed! Check the masks above, then move on to the Mask Editor.")
 
 
 

@@ -1,6 +1,11 @@
-requirements.txt
 data/
 examples/
 debug/
 plots/
 models/
+*pycache*/
+results/
+cache/
+.venv/
+.streamlit/
+.DS_store

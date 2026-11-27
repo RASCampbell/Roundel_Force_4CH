@@ -26,6 +26,10 @@ RUN pip install --no-cache-dir \
     streamlit-drawable-canvas-bogaczm  \
     imageio
 
+# ML segmentation (CPU-only torch)
+RUN pip install --no-cache-dir torch==2.3.0 --index-url https://download.pytorch.org/whl/cpu && \
+    pip install --no-cache-dir monai==1.3.2
+
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends fonts-dejavu-core && \

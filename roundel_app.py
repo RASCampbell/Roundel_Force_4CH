@@ -2,27 +2,107 @@
 # Configure Streamlit page
 # --------------------------------------------------------------
 from roundel_utils import *
+import hashlib
+import os
 import sax_prep
 st.set_page_config(page_title="Roundel", page_icon="⭕️", layout='wide')
 
 # -----------------------------
-# Single hardcoded case (no dropdown). Build image___/masks___/saxdf___ from the
-# SAX image + mask .nii.gz (paths set in sax_prep.py), then load that one case.
+# Pick a SAX cine stack from a DICOM folder (+ optional pre-segmented mask)
 # -----------------------------
 data_path = 'data/case'
-sax_series_uid = sax_prep.ensure_case_data(data_path)
-display_uid = sax_prep.get_display_uid()          # real series UID for display
 
-st.write('# Roundel App (2D)')
 
-patient, study_date, description = display_uid, '01-01-2020', 'short axis cine stack'
+@st.cache_data(show_spinner="Scanning DICOM folder...")
+def scan_stacks(folder, _rescan):
+    return sax_prep.group_into_stacks(sax_prep.scan_dicom_folder(folder))
 
-initialize_app(data_path, patient, study_date, sax_series_uid, preprocess=True)
+
+def _fmt_date(d):
+    return f"{d[6:8]}-{d[4:6]}-{d[:4]}" if len(d) == 8 and d.isdigit() else (d or "unknown")
+
+
+with st.sidebar:
+    st.header("Load SAX series")
+    folder = st.text_input("DICOM folder", value=os.environ.get("FORCE_DICOM_DIR", ""),
+                           placeholder="path/to/dicom/folder",
+                           help="Searched recursively. Series that share study, description, "
+                                "orientation and image size are grouped into one stack.")
+    if st.button("Scan folder", use_container_width=True):
+        st.session_state["rescan"] = st.session_state.get("rescan", 0) + 1
+
+    stacks = []
+    if folder and not os.path.isdir(folder):
+        st.error("Folder not found.")
+    elif folder:
+        stacks = scan_stacks(folder, st.session_state.get("rescan", 0))
+        if not stacks:
+            st.warning("No DICOM images with slice geometry found in this folder.")
+
+    if stacks:
+        stack_idx = st.selectbox("SAX stack", range(len(stacks)), format_func=lambda i: stacks[i]["label"])
+        series = stacks[stack_idx]["series"]
+        if len(series) > 1:
+            by_uid = {s["seriesuid"]: s for s in series}
+            picked = st.multiselect(
+                "Series in stack", list(by_uid), default=list(by_uid),
+                format_func=lambda u: f"{by_uid[u]['seriesnumber']} · {by_uid[u]['n_files']} images",
+                help="Deselect any series that shouldn't be part of the stack (e.g. repeats).")
+            series = [by_uid[u] for u in picked]
+
+        use_mask = st.checkbox("I have a pre-segmented mask")
+        mask_path = st.text_input(
+            "Mask file (.nii / .nii.gz)", disabled=not use_mask,
+            help="Shape (rows, cols, slices, frames) matching the stack; labels "
+                 "0 background, 1 myocardium, 2 blood pool. Without a mask the "
+                 "segmentation model runs once ED/ES are confirmed.")
+
+        if st.button("Load", type="primary", use_container_width=True, disabled=not series):
+            mask_path = mask_path.strip() if use_mask else ""
+            if use_mask and not os.path.isfile(mask_path):
+                st.error("Mask file not found.")
+            else:
+                files = [f for s in series for f in s["files"]]
+                case_uid = series[0]["seriesuid"]
+                try:
+                    with st.spinner("Reading DICOMs..."):
+                        case = sax_prep.build_case(data_path, files, case_uid, mask_path or None)
+                except ValueError as e:
+                    st.error(str(e))
+                else:
+                    # cached edits are keyed on the exact inputs, so a different
+                    # series selection or mask never picks up the wrong edits
+                    sig = "\n".join(sorted(files) + [case["mask_source"] or "model"])
+                    case.update({
+                        "case_key": f"{case_uid}__{hashlib.sha1(sig.encode()).hexdigest()[:10]}",
+                        "patient": series[0]["patient"] or "unknown",
+                        "study_date": _fmt_date(series[0]["studydate"]),
+                        "description": series[0]["description"],
+                        "n_series": len(series),
+                    })
+                    st.session_state["case"] = case
+                    st.rerun()
+
+case = st.session_state.get("case")
+st.write('# Roundel App (SAX)')
+if case is None:
+    st.info("Enter the path to a DICOM folder in the sidebar, check the DICOM series it finds and select the ones belonging to the SAX stack, then press **Load**.")
+    st.stop()
+
+sax_series_uid = case["seriesuid"]
+patient, study_date, description = case["patient"], case["study_date"], case["description"]
+# align_4ch reads the SAX slice geometry from this CSV
+st.session_state["force_sax_csv"] = case["sax_csv"]
+
+initialize_app(data_path, patient, study_date, sax_series_uid, case_key=case["case_key"], preprocess=True)
 pixelspacing, thickness = st.session_state.raw['pixelspacing'], st.session_state.raw['thickness']
+mask_txt = "pre-segmented" if case["mask_source"] else "segmentation model"
 
 # Display metadata in the app
-st.markdown(f"**SAX Series UID:** {display_uid} | **Patient:** {patient} | **Study Date:** {study_date}")
-st.markdown(f"**Description:** {description} | **Pixel Size**: {pixelspacing} x {pixelspacing}mm | **Slice Thickness**: {thickness} mm")
+uid_txt = sax_series_uid if case["n_series"] == 1 else f"{sax_series_uid} (+{case['n_series'] - 1} more series)"
+st.markdown(f"**SAX Series UID:** {uid_txt} | **Patient:** {patient} | **Study Date:** {study_date}")
+st.markdown(f"**Description:** {description} | **Pixel Size**: {pixelspacing} x {pixelspacing}mm | "
+            f"**Slice Thickness**: {thickness} mm | **Mask**: {mask_txt}")
 
 # --------------------------------------------------------------
 # App
@@ -59,6 +139,10 @@ if view == "Mask Editor 📝":
 # --------------------------------------------------------------
 
 if view == "Final Result ✅":
+    if not st.session_state.edv_esv_selected["confirmed"]:
+        st.error("Select and confirm EDV/ESV first.")
+        st.stop()
+
     raw = st.session_state.raw
     preprocessed = st.session_state.preprocessed
 
@@ -75,10 +159,6 @@ if view == "Final Result ✅":
     x_min, y_min, x_max, y_max = preprocessed['crop_box']
     dia_idx=st.session_state.edv_esv_selected['dia_idx']
     sys_idx=st.session_state.edv_esv_selected['sys_idx']
-    
-    if not st.session_state.edv_esv_selected["confirmed"]:
-        st.error("Select and confirm EDV/ESV first.")
-        st.stop()
 
     edited_mask = cv_zoom(edited_mask, 
                           zoom = [1/st.session_state['subpixel_resolution'],1/st.session_state['subpixel_resolution'],1,1], 
